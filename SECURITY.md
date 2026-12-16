@@ -12,7 +12,7 @@ deployment model, the controls that exist and the known gaps.
 ## Reporting a vulnerability
 
 Please report vulnerabilities privately through GitHub's
-[private vulnerability reporting](https://github.com/jameskbb/analystos/security/advisories/new)
+[private vulnerability reporting](https://github.com/jameskrape/analystos/security/advisories/new)
 rather than in a public issue. Include the affected component, steps to reproduce and the impact
 you observed.
 
