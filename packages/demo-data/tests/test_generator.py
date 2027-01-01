@@ -5,6 +5,7 @@ from __future__ import annotations
 import time
 
 import openpyxl
+import pytest
 from analystos_demo import generate
 
 
@@ -124,6 +125,17 @@ def test_cache_is_reused_and_validated(demo, tmp_path):
 
     again = bootstrap_paths(demo.data_dir, seed=42)
     assert again.manifest.content_hash == demo.manifest.content_hash
+
+
+@pytest.mark.parametrize("library", ["openpyxl", "pandas", "pyarrow"])
+def test_cache_is_stale_after_a_writer_library_upgrade(demo, monkeypatch, library):
+    """These libraries write their version into the files, so old files no longer match a fresh run."""
+    from analystos_demo import generator, loader
+
+    assert loader._valid_cache(demo.data_dir, seed=42) is not None
+    installed = generator.version
+    monkeypatch.setattr(generator, "version", lambda name: "0.0.0" if name == library else installed(name))
+    assert loader._valid_cache(demo.data_dir, seed=42) is None
 
 
 def test_stories_are_robust_to_the_seed(tmp_path):
