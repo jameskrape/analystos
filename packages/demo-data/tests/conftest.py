@@ -18,7 +18,7 @@ def demo_cache_dir() -> Path:
 
 @pytest.fixture(scope="session")
 def demo() -> DemoPaths:
-    """The seed-42 dataset, generated once and reused while the generator code is unchanged."""
+    """The seed-42 dataset, generated once and reused while `code_hash()` is unchanged."""
     return bootstrap_paths(demo_cache_dir(), seed=42)
 
 

@@ -14,6 +14,7 @@ import re
 import zipfile
 from dataclasses import dataclass
 from datetime import date, datetime
+from importlib.metadata import version
 from pathlib import Path
 from typing import Any
 
@@ -28,13 +29,17 @@ from . import stories as st
 
 GENERATOR_VERSION = "2.0.0"
 _CODE_FILES = ("catalog.py", "stories.py", "generator.py", "measure.py")
+# Each writes its own version into the Parquet or Excel files, so an upgrade changes the bytes.
+_WRITER_LIBRARIES = ("openpyxl", "pandas", "pyarrow")
 
 
 def code_hash() -> str:
-    """Hash of the generator's own source; a cached dataset is only reused when it matches."""
+    """Hash of the generator's source and writer library versions; a cache is only reused when it matches."""
     h = hashlib.sha256()
     for name in _CODE_FILES:
         h.update((Path(__file__).parent / name).read_bytes())
+    for lib in _WRITER_LIBRARIES:
+        h.update(f"{lib}=={version(lib)}\n".encode())
     return h.hexdigest()[:16]
 
 
