@@ -1521,6 +1521,7 @@ def inspect_file(
         insp.encoding = "utf-8"
         insp.tables = [table]
     else:
+        import pyarrow as pa
         import pyarrow.parquet as pq
 
         try:
@@ -1530,7 +1531,9 @@ def inspect_file(
         head = next(pf.iter_batches(batch_size=PREVIEW_ROWS), None)
         # Show the columns as stored: an index saved by pandas is a column, and whole numbers stay whole.
         prev = (
-            head.to_pandas(ignore_metadata=True, integer_object_nulls=True)
+            _readable_times(pa.Table.from_batches([head])).to_pandas(
+                ignore_metadata=True, integer_object_nulls=True
+            )
             if head is not None
             else pd.DataFrame(columns=pf.schema_arrow.names)
         )
@@ -1586,6 +1589,20 @@ def _arrow_kind(t: Any) -> Literal["integer", "float", "boolean", "date", "times
     if pa.types.is_timestamp(t):
         return "timestamp"
     return "string"
+
+
+def _readable_times(table: Any) -> Any:
+    """Times of day finer than a microsecond as text: Python's ``time`` cannot hold them."""
+    import pyarrow as pa
+
+    for i, f in enumerate(table.schema):
+        if f.type == pa.time64("ns"):
+            try:
+                col = table.column(i).cast(pa.time64("us"))
+            except pa.ArrowInvalid:
+                col = table.column(i).cast(pa.string())
+            table = table.set_column(i, f.name, col)
+    return table
 
 
 def _arrow_notes(t: Any) -> list[str]:
@@ -1689,7 +1706,7 @@ def load_table_frame(
         except Exception as exc:
             raise IngestError(f"cannot read parquet file: {exc}") from exc
         names = _dedupe([normalize_column_name(n, i) for i, n in enumerate(arrow.column_names)])
-        arrow = arrow.rename_columns(names)
+        arrow = _readable_times(arrow.rename_columns(names))
         df = arrow.to_pandas(
             ignore_metadata=True,
             integer_object_nulls=True,
@@ -1769,7 +1786,11 @@ def _frame_to_arrow(df: pd.DataFrame, cols: list[DetectedColumn]) -> Any:
         if typ == "date":
             arr = pa.array([v if not _is_missing(v) else None for v in s], type=pa.date32())
         elif typ == "timestamp":
-            arr = pa.array(pd.to_datetime(s), type=pa.timestamp("us"))
+            ts = pd.to_datetime(s)
+            try:
+                arr = pa.array(ts, type=pa.timestamp("us"))
+            except pa.ArrowInvalid:  # finer than a microsecond
+                arr = pa.array(ts, type=pa.timestamp("ns"))
         elif typ == "integer":
             try:
                 arr = pa.array(s, type=pa.int64(), from_pandas=True)
@@ -1786,6 +1807,14 @@ def _frame_to_arrow(df: pd.DataFrame, cols: list[DetectedColumn]) -> Any:
                 arr = pa.array([None if _is_missing(v) else str(v) for v in s], type=pa.string())
             else:
                 arr = pa.Array.from_pandas(s)
+                if pa.types.is_duration(arr.type):
+                    try:
+                        arr = arr.cast(pa.duration("us"))
+                    except pa.ArrowInvalid as exc:
+                        raise IngestError(
+                            f"column {name!r} has durations finer than a microsecond, "
+                            "which cannot be stored exactly"
+                        ) from exc
         arrays.append(arr)
         fields.append(pa.field(str(name), arr.type))
     return pa.Table.from_arrays(arrays, schema=pa.schema(fields))

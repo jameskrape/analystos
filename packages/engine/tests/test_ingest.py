@@ -516,6 +516,43 @@ def test_parquet_decimals_too_wide_to_store_are_refused(tmp_path, store):
         ingest_file(store, p)
 
 
+def test_parquet_times_and_durations_with_blanks(tmp_path, store):
+    p = tmp_path / "times.parquet"
+    ns = 1_767_225_600_000_000_000  # 2026-01-01
+    pq.write_table(
+        pa.table(
+            {
+                "ts": pa.array([ns, None], pa.timestamp("ns")),
+                "ts_fine": pa.array([ns + 1, None], pa.timestamp("ns")),
+                "took": pa.array([1_500_000_000, None], pa.duration("ns")),
+                "clock": pa.array([34_200_000_000_000, None], pa.time64("ns")),
+                "clock_fine": pa.array([34_200_000_000_001, None], pa.time64("ns")),
+            }
+        ),
+        p,
+    )
+    start = dt.datetime(2026, 1, 1)
+    assert inspect_file(p).tables[0].preview_rows == [
+        [start, pd.Timestamp(ns + 1), 1.5, dt.time(9, 30), "09:30:00.000000001"],
+        [None] * 5,
+    ]
+    info = ingest_file(store, p)
+    assert [c.type for c in info.columns] == ["TIMESTAMP", "TIMESTAMP_NS", "INTERVAL", "VARCHAR", "VARCHAR"]
+    res = store.execute_read("SELECT ts::VARCHAR, ts_fine::VARCHAR, took, clock, clock_fine FROM times")
+    assert res.rows == [
+        ["2026-01-01 00:00:00", "2026-01-01 00:00:00.000000001", 1.5, "09:30:00", "09:30:00.000000001"],
+        [None] * 5,
+    ]
+    assert profile_table(store, "times").column("ts_fine").null_count == 1
+
+
+def test_parquet_durations_too_fine_to_store_are_refused(tmp_path, store):
+    p = tmp_path / "fine.parquet"
+    pq.write_table(pa.table({"v": pa.array([1], pa.duration("ns"))}), p)
+    with pytest.raises(IngestError, match="column 'v' has durations finer than a microsecond"):
+        ingest_file(store, p)
+
+
 # ------------------------------------------------------------------------ inference unit
 
 
