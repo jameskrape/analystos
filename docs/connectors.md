@@ -10,7 +10,7 @@ store. Source files are never modified.
 | CSV / TSV / TXT | Encoding from BOM, UTF-8, then `charset_normalizer`, falling back to Latin-1; delimiter sniffed among `, ; \t \|` |
 | Excel (`.xlsx`, `.xlsm`) | All sheets scanned (hidden sheets reported); formulas read as cached values (formulas without a cached value are reported); header row detected by scoring the first 25 rows; title rows, blank separator rows, "Total" footers and trailing notes are skipped and reported; merged cells and multiple table blocks per sheet are detected; Excel date serials converted. `.xls` is rejected with a "save as .xlsx" message. Zip-bomb checks run first. |
 | JSON | Array of records, a wrapper object with a list, or columnar JSON; nested values flattened (`a_b`) or stored as JSON text. NDJSON / JSONL too. |
-| Parquet | Read directly. |
+| Parquet | Read directly, in the file's own types. Decimals are stored exactly up to 38 digits (wider values are refused); query results and exports show them as floating-point numbers, about 15 significant digits. Timestamps keep nanoseconds when the file has them; durations finer than a microsecond are refused. |
 
 `IngestOptions`: `table_name`, `table_key` (which sheet/block), `sheet`, `header_row` (1-based),
 `if_exists` (fail, replace, append), `column_types`, `column_names`, `delimiter`, `encoding`,

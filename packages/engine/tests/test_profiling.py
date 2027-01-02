@@ -3,6 +3,7 @@ from __future__ import annotations
 import datetime as dt
 
 import pandas as pd
+import pyarrow as pa
 import pytest
 from analystos_engine.profiling import profile_table
 from analystos_engine.store import WorkspaceStore
@@ -128,3 +129,13 @@ def test_star_schema_foreign_keys(star_store):
     assert "identifier" in p.column("order_id").semantic_roles
     assert "foreign_key" in p.column("customer_id").semantic_roles
     assert not issues_by(p, "duplicate_ids")
+
+
+def test_infinite_values_are_left_out_of_the_statistics():
+    store = WorkspaceStore.in_memory()
+    values = [1.0, 2.0, 3.0, float("inf"), float("-inf"), 1e308, None]
+    store.write_table("t", pa.table({"v": pa.array(values, pa.float64())}))
+    prof = profile_table(store, "t")
+    col = prof.column("v")
+    assert (col.mean, col.median, col.stddev, col.null_count) == (2.0, 2.0, 1.0, 1)
+    assert [(i.code, i.count) for i in prof.issues if i.column == "v"] == [("impossible_values", 3)]

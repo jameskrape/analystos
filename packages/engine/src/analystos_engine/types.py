@@ -76,7 +76,7 @@ def normalize_value(value: Any) -> Any:
     """Convert a database value to a JSON-friendly Python value.
 
     Dates, datetimes and times stay native (Pydantic serialises them as ISO
-    strings). Decimals become floats, UUIDs strings, bytes base64, NaN None.
+    strings). Decimals become floats, UUIDs strings, bytes base64, NaN and NaT None.
     """
     if value is None:
         return None
@@ -88,7 +88,7 @@ def normalize_value(value: Any) -> Any:
         f = float(value)
         return None if math.isnan(f) else f
     if isinstance(value, dt.datetime | dt.date | dt.time):
-        return value
+        return value if value == value else None  # pandas' NaT is a datetime that does not equal itself
     if isinstance(value, dt.timedelta):
         return value.total_seconds()
     if isinstance(value, uuid.UUID):

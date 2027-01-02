@@ -640,6 +640,17 @@ def infer_column(
     return _col_result(name, original, "string", out, null_count, notes, nonconf, len(nonconf), candidate)
 
 
+def _exact_int(v: Any) -> int | None:
+    """The whole number in a cell, read without the rounding a float applies past 2**53."""
+    if isinstance(v, int | np.integer):
+        return int(v)
+    if isinstance(v, float):
+        return int(v) if v.is_integer() and abs(v) < 2**53 else None
+    if isinstance(v, str) and re.fullmatch(r"[+-]?(\d{1,3}(,\d{3}){1,9}|\d{1,30})", v.strip()):
+        return int(v.replace(",", ""))
+    return None
+
+
 def _numeric_result(
     name: str,
     original: str,
@@ -652,7 +663,22 @@ def _numeric_result(
     nonconf: list[str] | None = None,
 ) -> tuple[pd.Series, DetectedColumn]:
     valid = nums.dropna()
-    integral = bool((valid == np.floor(valid)).all()) and bool((valid.abs() < 2**53).all())
+    integral = bool((valid == np.floor(valid)).all())
+    if integral and force != "float" and bool((valid.abs() >= 2**53).any()):
+        ints = [
+            None if math.isnan(n) else _exact_int(v)
+            for v, n in zip(raw[~na_mask], nums.tolist(), strict=True)
+        ]
+        found = [i for i in ints if i is not None]
+        if len(found) == len(valid):
+            if (min(found) >= -(2**63) and max(found) < 2**63) or (min(found) >= 0 and max(found) < 2**64):
+                series = pd.Series([None] * len(raw), dtype=object)
+                series[~na_mask] = pd.Series(ints, dtype=object).values
+                return _col_result(
+                    name, original, "integer", series, null_count, notes, nonconf, len(nonconf or [])
+                )
+            notes.append("whole numbers beyond 64 bits are stored as approximate values")
+    integral = integral and bool((valid.abs() < 2**53).all())
     typ = force if force in ("integer", "float") else ("integer" if integral else "float")
     if typ == "integer" and not integral:
         notes.append("fractional values rounded to integers")
@@ -1362,6 +1388,17 @@ def _csv_tables(
 # ------------------------------------------------------------------------- JSON
 
 
+def _flatten(record: dict[str, Any], prefix: str = "") -> dict[str, Any]:
+    """Nested objects as ``a_b`` keys, in the column order of ``pd.json_normalize``: plain values first."""
+    out = {} if prefix else {str(k): v for k, v in record.items() if not isinstance(v, dict)}
+    for k, v in record.items():
+        if isinstance(v, dict):
+            out.update(_flatten(v, f"{prefix}{k}_"))
+        elif prefix:
+            out[f"{prefix}{k}"] = v
+    return out
+
+
 def _json_frame(path: Path, fmt: Format) -> tuple[pd.DataFrame, list[str]]:
     notes: list[str] = []
     if fmt == "ndjson":
@@ -1407,7 +1444,8 @@ def _json_frame(path: Path, fmt: Format) -> tuple[pd.DataFrame, list[str]]:
             data = [{"value": x} for x in data]
         else:
             raise IngestError("JSON array must contain objects")
-    df = pd.json_normalize(data, sep="_") if data else pd.DataFrame()
+    # dtype=object: pandas would turn whole numbers next to blanks into floats.
+    df = pd.DataFrame([_flatten(r) for r in data], dtype=object)
     for c in df.columns:
         if df[c].map(lambda v: isinstance(v, list | dict)).any():
             df[c] = df[c].map(lambda v: json.dumps(v) if isinstance(v, list | dict) else v)
@@ -1483,6 +1521,7 @@ def inspect_file(
         insp.encoding = "utf-8"
         insp.tables = [table]
     else:
+        import pyarrow as pa
         import pyarrow.parquet as pq
 
         try:
@@ -1492,7 +1531,9 @@ def inspect_file(
         head = next(pf.iter_batches(batch_size=PREVIEW_ROWS), None)
         # Show the columns as stored: an index saved by pandas is a column, and whole numbers stay whole.
         prev = (
-            head.to_pandas(ignore_metadata=True, integer_object_nulls=True)
+            _readable_times(pa.Table.from_batches([head])).to_pandas(
+                ignore_metadata=True, integer_object_nulls=True
+            )
             if head is not None
             else pd.DataFrame(columns=pf.schema_arrow.names)
         )
@@ -1501,6 +1542,7 @@ def inspect_file(
                 name=normalize_column_name(f.name, i),
                 original_name=f.name,
                 inferred_type=_arrow_kind(f.type),
+                notes=_arrow_notes(f.type),
                 sample_values=[normalize_value(v) for v in prev[f.name].dropna().head(5).tolist()]
                 if f.name in prev
                 else [],
@@ -1547,6 +1589,28 @@ def _arrow_kind(t: Any) -> Literal["integer", "float", "boolean", "date", "times
     if pa.types.is_timestamp(t):
         return "timestamp"
     return "string"
+
+
+def _readable_times(table: Any) -> Any:
+    """Times of day finer than a microsecond as text: Python's ``time`` cannot hold them."""
+    import pyarrow as pa
+
+    for i, f in enumerate(table.schema):
+        if f.type == pa.time64("ns"):
+            try:
+                col = table.column(i).cast(pa.time64("us"))
+            except pa.ArrowInvalid:
+                col = table.column(i).cast(pa.string())
+            table = table.set_column(i, f.name, col)
+    return table
+
+
+def _arrow_notes(t: Any) -> list[str]:
+    import pyarrow as pa
+
+    if pa.types.is_decimal(t) and t.precision > 15:
+        return ["decimals are stored exactly; results show about 15 significant digits"]
+    return []
 
 
 def _infer_frame(
@@ -1633,17 +1697,28 @@ def load_table_frame(
         _finish_table(table, df, cols, notes)
         insp.tables = [table]
     else:
+        import pyarrow as pa
         import pyarrow.parquet as pq
 
         try:
             arrow = pq.read_table(p)
+            arrow.validate(full=True)
         except Exception as exc:
             raise IngestError(f"cannot read parquet file: {exc}") from exc
         names = _dedupe([normalize_column_name(n, i) for i, n in enumerate(arrow.column_names)])
-        arrow = arrow.rename_columns(names)
-        df = arrow.to_pandas(ignore_metadata=True)
+        arrow = _readable_times(arrow.rename_columns(names))
+        df = arrow.to_pandas(
+            ignore_metadata=True,
+            integer_object_nulls=True,
+            types_mapper=lambda t: pd.ArrowDtype(t) if pa.types.is_decimal(t) else None,
+        )
         cols = [
-            DetectedColumn(name=n, original_name=o, inferred_type=_arrow_kind(arrow.schema.field(n).type))
+            DetectedColumn(
+                name=n,
+                original_name=o,
+                inferred_type=_arrow_kind(arrow.schema.field(n).type),
+                notes=_arrow_notes(arrow.schema.field(n).type),
+            )
             for n, o in zip(names, pq.read_schema(p).names, strict=True)
         ]
         table = DetectedTable(
@@ -1679,14 +1754,24 @@ def ingest_file(store: WorkspaceStore, path: str | Path, options: IngestOptions 
         validate_table_name(name)
     except StoreError as exc:
         raise IngestError(str(exc)) from exc
-    for col in df.columns:
-        if df[col].dtype == object:
-            df[col] = df[col].map(lambda v: None if _is_missing(v) else v)
     arrow = _frame_to_arrow(df, table.columns)
     try:
         return store.write_table(name, arrow, if_exists=opts.if_exists)
     except StoreError as exc:
         raise IngestError(str(exc)) from exc
+
+
+def _storable_decimals(name: str, arr: Any) -> Any:
+    """Decimals in the widest form DuckDB can hold: 38 digits and no negative scale."""
+    import pyarrow as pa
+
+    t = arr.type
+    try:
+        return arr.cast(pa.decimal128(min(38, t.precision - min(t.scale, 0)), max(t.scale, 0)))
+    except pa.ArrowInvalid as exc:
+        raise IngestError(
+            f"column {name!r} has decimals with more than 38 digits, which cannot be stored exactly"
+        ) from exc
 
 
 def _frame_to_arrow(df: pd.DataFrame, cols: list[DetectedColumn]) -> Any:
@@ -1701,9 +1786,18 @@ def _frame_to_arrow(df: pd.DataFrame, cols: list[DetectedColumn]) -> Any:
         if typ == "date":
             arr = pa.array([v if not _is_missing(v) else None for v in s], type=pa.date32())
         elif typ == "timestamp":
-            arr = pa.array(pd.to_datetime(s), type=pa.timestamp("us"))
+            ts = pd.to_datetime(s)
+            try:
+                arr = pa.array(ts, type=pa.timestamp("us"))
+            except pa.ArrowInvalid:  # finer than a microsecond
+                arr = pa.array(ts, type=pa.timestamp("ns"))
         elif typ == "integer":
-            arr = pa.array(s, type=pa.int64(), from_pandas=True)
+            try:
+                arr = pa.array(s, type=pa.int64(), from_pandas=True)
+            except (pa.ArrowInvalid, OverflowError):  # only unsigned values go past the int64 range
+                arr = pa.array(s, type=pa.uint64(), from_pandas=True)
+        elif isinstance(s.dtype, pd.ArrowDtype):
+            arr = _storable_decimals(name, pa.array(s))
         elif typ == "float":
             arr = pa.array(s, type=pa.float64(), from_pandas=True)
         elif typ == "boolean":
@@ -1713,6 +1807,14 @@ def _frame_to_arrow(df: pd.DataFrame, cols: list[DetectedColumn]) -> Any:
                 arr = pa.array([None if _is_missing(v) else str(v) for v in s], type=pa.string())
             else:
                 arr = pa.Array.from_pandas(s)
+                if pa.types.is_duration(arr.type):
+                    try:
+                        arr = arr.cast(pa.duration("us"))
+                    except pa.ArrowInvalid as exc:
+                        raise IngestError(
+                            f"column {name!r} has durations finer than a microsecond, "
+                            "which cannot be stored exactly"
+                        ) from exc
         arrays.append(arr)
         fields.append(pa.field(str(name), arr.type))
     return pa.Table.from_arrays(arrays, schema=pa.schema(fields))

@@ -3,6 +3,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 import zipfile
+from decimal import Decimal
 from pathlib import Path
 
 import openpyxl
@@ -18,6 +19,7 @@ from analystos_engine.ingest import (
     inspect_file,
     normalize_column_name,
 )
+from analystos_engine.profiling import profile_table
 from analystos_engine.store import WorkspaceStore
 
 
@@ -427,6 +429,128 @@ def test_parquet_preview_keeps_whole_numbers_next_to_blanks(tmp_path):
     t = inspect_file(p).tables[0]
     assert t.preview_rows == [[1], [None], [big]]
     assert [type(v) for v in t.columns[0].sample_values] == [int, int]
+
+
+def test_reject_parquet_files_with_invalid_text(tmp_path, store):
+    data = pa.py_buffer("h\u00e9".encode() + b"ab\xc3")
+    text = pa.Array.from_buffers(pa.string(), 2, [None, pa.array([0, 3, 6], pa.int32()).buffers()[1], data])
+    p = tmp_path / "text.parquet"
+    pq.write_table(pa.table({"v": text}), p)
+    with pytest.raises(IngestError, match="cannot read parquet file"):
+        ingest_file(store, p)
+    assert store.list_tables() == []
+
+
+def test_parquet_whole_numbers_next_to_blanks_are_stored_exactly(tmp_path, store):
+    p = tmp_path / "blanks.parquet"
+    values = [1, None, 2**53 + 1, -(2**53) - 1, 2**63 - 1]
+    pq.write_table(pa.table({"n": pa.array(values, pa.int64())}), p)
+    ingest_file(store, p)
+    assert store.execute_read("SELECT n FROM blanks").column_values("n") == values
+
+
+def test_parquet_large_unsigned_integers_are_stored_exactly(tmp_path, store):
+    p = tmp_path / "unsigned.parquet"
+    big = [1, None, 2**64 - 1]
+    pq.write_table(
+        pa.table({"big": pa.array(big, pa.uint64()), "small": pa.array([1, None, 2], pa.uint64())}), p
+    )
+    info = ingest_file(store, p)
+    assert [c.type for c in info.columns] == ["UBIGINT", "BIGINT"]
+    assert store.execute_read("SELECT big FROM unsigned").column_values("big") == big
+
+
+@pytest.mark.parametrize("ext", ["csv", "xlsx", "json"])
+def test_large_whole_numbers_are_stored_exactly(tmp_path, store, ext):
+    values = [1, None, 2**53 + 1, 2**64 - 1]
+    p = tmp_path / f"ids.{ext}"
+    if ext == "csv":
+        p.write_text("n,k\n" + "".join(f"{'' if v is None else v},a\n" for v in values))
+    elif ext == "xlsx":
+        wb = openpyxl.Workbook()
+        for row in [["n", "k"], *[[v and str(v), "a"] for v in values]]:  # number cells hold 15 digits
+            wb.active.append(row)
+        wb.save(p)
+    else:
+        p.write_text(json.dumps([{"n": v, "k": "a"} for v in values]))
+    t = inspect_file(p).tables[0]
+    assert t.columns[0].inferred_type == "integer"
+    assert [r[0] for r in t.preview_rows] == values
+    ingest_file(store, p)
+    assert store.execute_read("SELECT n FROM ids").column_values("n") == values
+
+
+def test_whole_numbers_too_large_to_store_are_reported():
+    _, info = infer_column(["1", str(2**64)], "n")
+    assert info.inferred_type == "float"
+    assert info.notes == ["whole numbers beyond 64 bits are stored as approximate values"]
+
+
+def test_parquet_decimals_are_stored_exactly(tmp_path, store):
+    p = tmp_path / "money.parquet"
+    exact = [Decimal("12345678901234567.89"), None, Decimal("0.01")]
+    wide = [Decimal("9" * 38), Decimal(1), Decimal(2)]
+    pq.write_table(
+        pa.table(
+            {
+                "amount": pa.array(exact, pa.decimal128(20, 2)),
+                "wide": pa.array(wide, pa.decimal128(38, 0)),
+                "d256": pa.array(exact, pa.decimal256(50, 2)),
+            }
+        ),
+        p,
+    )
+    assert "about 15 significant digits" in inspect_file(p).tables[0].columns[0].notes[0]
+    info = ingest_file(store, p)
+    assert [c.type for c in info.columns] == ["DECIMAL(20,2)", "DECIMAL(38,0)", "DECIMAL(38,2)"]
+    res = store.execute_read("SELECT amount::VARCHAR, wide::VARCHAR, d256::VARCHAR FROM money")
+    assert res.rows[0] == ["12345678901234567.89", "9" * 38, "12345678901234567.89"]
+    assert store.execute_read("SELECT sum(amount)::VARCHAR FROM money").scalar() == "12345678901234567.90"
+    assert profile_table(store, "money").column("wide").inferred_type == "decimal"
+
+
+def test_parquet_decimals_too_wide_to_store_are_refused(tmp_path, store):
+    p = tmp_path / "wide.parquet"
+    pq.write_table(pa.table({"v": pa.array([Decimal("9" * 50)], pa.decimal256(50, 0))}), p)
+    with pytest.raises(IngestError, match="column 'v' has decimals with more than 38 digits"):
+        ingest_file(store, p)
+
+
+def test_parquet_times_and_durations_with_blanks(tmp_path, store):
+    p = tmp_path / "times.parquet"
+    ns = 1_767_225_600_000_000_000  # 2026-01-01
+    pq.write_table(
+        pa.table(
+            {
+                "ts": pa.array([ns, None], pa.timestamp("ns")),
+                "ts_fine": pa.array([ns + 1, None], pa.timestamp("ns")),
+                "took": pa.array([1_500_000_000, None], pa.duration("ns")),
+                "clock": pa.array([34_200_000_000_000, None], pa.time64("ns")),
+                "clock_fine": pa.array([34_200_000_000_001, None], pa.time64("ns")),
+            }
+        ),
+        p,
+    )
+    start = dt.datetime(2026, 1, 1)
+    assert inspect_file(p).tables[0].preview_rows == [
+        [start, pd.Timestamp(ns + 1), 1.5, dt.time(9, 30), "09:30:00.000000001"],
+        [None] * 5,
+    ]
+    info = ingest_file(store, p)
+    assert [c.type for c in info.columns] == ["TIMESTAMP", "TIMESTAMP_NS", "INTERVAL", "VARCHAR", "VARCHAR"]
+    res = store.execute_read("SELECT ts::VARCHAR, ts_fine::VARCHAR, took, clock, clock_fine FROM times")
+    assert res.rows == [
+        ["2026-01-01 00:00:00", "2026-01-01 00:00:00.000000001", 1.5, "09:30:00", "09:30:00.000000001"],
+        [None] * 5,
+    ]
+    assert profile_table(store, "times").column("ts_fine").null_count == 1
+
+
+def test_parquet_durations_too_fine_to_store_are_refused(tmp_path, store):
+    p = tmp_path / "fine.parquet"
+    pq.write_table(pa.table({"v": pa.array([1], pa.duration("ns"))}), p)
+    with pytest.raises(IngestError, match="column 'v' has durations finer than a microsecond"):
+        ingest_file(store, p)
 
 
 # ------------------------------------------------------------------------ inference unit

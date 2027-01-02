@@ -245,11 +245,14 @@ def _profile_column(
     if numeric or is_temporal or is_str:
         parts += [f"min({c}) AS mn", f"max({c}) AS mx"]
     if numeric:
+        # DuckDB refuses the standard deviation of infinite values, or of values whose square overflows.
+        usable = f"FILTER (WHERE abs({c}::DOUBLE) < 1e150)"
         parts += [
-            f"avg({c}::DOUBLE) AS mean",
-            f"median({c}::DOUBLE) AS med",
-            f"stddev_samp({c}::DOUBLE) AS sd",
-            f"quantile_cont({c}::DOUBLE, [0.05, 0.25, 0.5, 0.75, 0.95]) AS qs",
+            f"avg({c}::DOUBLE) {usable} AS mean",
+            f"median({c}::DOUBLE) {usable} AS med",
+            f"stddev_samp({c}::DOUBLE) {usable} AS sd",
+            f"quantile_cont({c}::DOUBLE, [0.05, 0.25, 0.5, 0.75, 0.95]) {usable} AS qs",
+            f"count({c}) - count(*) {usable} AS unusable",
             f"count(*) FILTER (WHERE {c} = 0) AS zeros",
             f"count(*) FILTER (WHERE {c} < 0) AS negs",
         ]
@@ -487,15 +490,26 @@ def _column_issues(
                     count=p.distinct_count,
                 )
             )
+    unusable = int(rec.get("unusable") or 0)
+    if unusable:
+        issues.append(
+            ProfileIssue(
+                code="impossible_values",
+                severity="warning",
+                column=p.name,
+                message=f"{unusable} infinite or extremely large values are left out of the statistics",
+                count=unusable,
+                evidence={"rule": "abs(value) < 1e150"},
+            )
+        )
     if _is_numeric(p.inferred_type) and "identifier" not in roles and "foreign_key" not in roles:
         q1, q3 = p.quantiles.get("p25"), p.quantiles.get("p75")
         if q1 is not None and q3 is not None and q3 > q1:
             iqr = q3 - q1
             lo, hi = q1 - 3 * iqr, q3 + 3 * iqr
-            cnt = int(
-                store.execute_read(f"SELECT count(*) FROM {src} WHERE {c} < {lo!r} OR {c} > {hi!r}").scalar()
-                or 0
-            )
+            # as DOUBLE: a 38-digit decimal cannot be compared with a fractional literal
+            outside = f"{c}::DOUBLE < {lo!r} OR {c}::DOUBLE > {hi!r}"
+            cnt = int(store.execute_read(f"SELECT count(*) FROM {src} WHERE {outside}").scalar() or 0)
             if cnt and cnt / nn < 0.05:
                 issues.append(
                     ProfileIssue(
@@ -504,7 +518,7 @@ def _column_issues(
                         column=p.name,
                         message=f"{cnt} values fall outside 3x the interquartile range [{lo:.4g}, {hi:.4g}]",
                         count=cnt,
-                        sample_values=_samples(store, src, c, f"{c} < {lo!r} OR {c} > {hi!r}"),
+                        sample_values=_samples(store, src, c, outside),
                         evidence={
                             "q1": q1,
                             "q3": q3,

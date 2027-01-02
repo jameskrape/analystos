@@ -5,6 +5,7 @@ has to follow (package boundaries: docs/architecture.md)."""
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any
 
@@ -14,7 +15,7 @@ from pydantic import BaseModel
 def dump(obj: Any) -> Any:
     """JSON-safe dump of engine objects (Pydantic models, lists, dicts)."""
     if isinstance(obj, BaseModel):
-        return obj.model_dump(mode="json")
+        return json.loads(obj.model_dump_json())  # infinity becomes null; mode="json" would keep it
     if isinstance(obj, list | tuple):
         return [dump(o) for o in obj]
     if isinstance(obj, dict):

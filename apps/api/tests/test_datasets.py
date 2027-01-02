@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import io
+import json
 from typing import Any
 
 import pytest
 from analystos_api.main import create_app
+from analystos_api.models import Dataset
 from conftest import ApiClient, make_settings
 
 CSV = b"order_id,customer,amount,order_date\n1,Acme,100.5,2026-08-01\n2,Beta,20,2026-08-02\n3,Acme,-5,2026-08-03\n"
@@ -180,3 +182,15 @@ def test_inspect_overrides_match_ingest(local_client: ApiClient, workspace: dict
     )
     table = r.json()["preview"]["tables"][0]
     assert [c["name"] for c in table["columns"]] == ["a", "b", "c"] and len(table["preview_rows"]) == 1
+
+
+def test_infinite_values_do_not_fail_the_ingest(
+    app: Any, local_client: ApiClient, workspace: dict[str, Any]
+) -> None:
+    ws = workspace["id"]
+    up = upload(local_client, ws, "readings.json", b'[{"v": 1.5}, {"v": Infinity}, {"v": 2.5}]').json()
+    ds_id = ingest(local_client, ws, up["id"])["dataset_id"]
+    with app.state.aos.session_factory() as db:
+        ds = db.get(Dataset, ds_id)
+        assert ds is not None and ds.profile_status == "ready"
+        json.dumps(ds.profile, allow_nan=False)  # strict JSON, as Postgres requires
