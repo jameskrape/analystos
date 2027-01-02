@@ -3,6 +3,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 import zipfile
+from decimal import Decimal
 from pathlib import Path
 
 import openpyxl
@@ -18,6 +19,7 @@ from analystos_engine.ingest import (
     inspect_file,
     normalize_column_name,
 )
+from analystos_engine.profiling import profile_table
 from analystos_engine.store import WorkspaceStore
 
 
@@ -482,6 +484,36 @@ def test_whole_numbers_too_large_to_store_are_reported():
     _, info = infer_column(["1", str(2**64)], "n")
     assert info.inferred_type == "float"
     assert info.notes == ["whole numbers beyond 64 bits are stored as approximate values"]
+
+
+def test_parquet_decimals_are_stored_exactly(tmp_path, store):
+    p = tmp_path / "money.parquet"
+    exact = [Decimal("12345678901234567.89"), None, Decimal("0.01")]
+    wide = [Decimal("9" * 38), Decimal(1), Decimal(2)]
+    pq.write_table(
+        pa.table(
+            {
+                "amount": pa.array(exact, pa.decimal128(20, 2)),
+                "wide": pa.array(wide, pa.decimal128(38, 0)),
+                "d256": pa.array(exact, pa.decimal256(50, 2)),
+            }
+        ),
+        p,
+    )
+    assert "about 15 significant digits" in inspect_file(p).tables[0].columns[0].notes[0]
+    info = ingest_file(store, p)
+    assert [c.type for c in info.columns] == ["DECIMAL(20,2)", "DECIMAL(38,0)", "DECIMAL(38,2)"]
+    res = store.execute_read("SELECT amount::VARCHAR, wide::VARCHAR, d256::VARCHAR FROM money")
+    assert res.rows[0] == ["12345678901234567.89", "9" * 38, "12345678901234567.89"]
+    assert store.execute_read("SELECT sum(amount)::VARCHAR FROM money").scalar() == "12345678901234567.90"
+    assert profile_table(store, "money").column("wide").inferred_type == "decimal"
+
+
+def test_parquet_decimals_too_wide_to_store_are_refused(tmp_path, store):
+    p = tmp_path / "wide.parquet"
+    pq.write_table(pa.table({"v": pa.array([Decimal("9" * 50)], pa.decimal256(50, 0))}), p)
+    with pytest.raises(IngestError, match="column 'v' has decimals with more than 38 digits"):
+        ingest_file(store, p)
 
 
 # ------------------------------------------------------------------------ inference unit

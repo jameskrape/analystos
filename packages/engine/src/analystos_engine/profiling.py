@@ -492,10 +492,9 @@ def _column_issues(
         if q1 is not None and q3 is not None and q3 > q1:
             iqr = q3 - q1
             lo, hi = q1 - 3 * iqr, q3 + 3 * iqr
-            cnt = int(
-                store.execute_read(f"SELECT count(*) FROM {src} WHERE {c} < {lo!r} OR {c} > {hi!r}").scalar()
-                or 0
-            )
+            # as DOUBLE: a 38-digit decimal cannot be compared with a fractional literal
+            outside = f"{c}::DOUBLE < {lo!r} OR {c}::DOUBLE > {hi!r}"
+            cnt = int(store.execute_read(f"SELECT count(*) FROM {src} WHERE {outside}").scalar() or 0)
             if cnt and cnt / nn < 0.05:
                 issues.append(
                     ProfileIssue(
@@ -504,7 +503,7 @@ def _column_issues(
                         column=p.name,
                         message=f"{cnt} values fall outside 3x the interquartile range [{lo:.4g}, {hi:.4g}]",
                         count=cnt,
-                        sample_values=_samples(store, src, c, f"{c} < {lo!r} OR {c} > {hi!r}"),
+                        sample_values=_samples(store, src, c, outside),
                         evidence={
                             "q1": q1,
                             "q3": q3,

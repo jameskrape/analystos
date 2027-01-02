@@ -1539,6 +1539,7 @@ def inspect_file(
                 name=normalize_column_name(f.name, i),
                 original_name=f.name,
                 inferred_type=_arrow_kind(f.type),
+                notes=_arrow_notes(f.type),
                 sample_values=[normalize_value(v) for v in prev[f.name].dropna().head(5).tolist()]
                 if f.name in prev
                 else [],
@@ -1585,6 +1586,14 @@ def _arrow_kind(t: Any) -> Literal["integer", "float", "boolean", "date", "times
     if pa.types.is_timestamp(t):
         return "timestamp"
     return "string"
+
+
+def _arrow_notes(t: Any) -> list[str]:
+    import pyarrow as pa
+
+    if pa.types.is_decimal(t) and t.precision > 15:
+        return ["decimals are stored exactly; results show about 15 significant digits"]
+    return []
 
 
 def _infer_frame(
@@ -1671,6 +1680,7 @@ def load_table_frame(
         _finish_table(table, df, cols, notes)
         insp.tables = [table]
     else:
+        import pyarrow as pa
         import pyarrow.parquet as pq
 
         try:
@@ -1680,9 +1690,18 @@ def load_table_frame(
             raise IngestError(f"cannot read parquet file: {exc}") from exc
         names = _dedupe([normalize_column_name(n, i) for i, n in enumerate(arrow.column_names)])
         arrow = arrow.rename_columns(names)
-        df = arrow.to_pandas(ignore_metadata=True, integer_object_nulls=True)
+        df = arrow.to_pandas(
+            ignore_metadata=True,
+            integer_object_nulls=True,
+            types_mapper=lambda t: pd.ArrowDtype(t) if pa.types.is_decimal(t) else None,
+        )
         cols = [
-            DetectedColumn(name=n, original_name=o, inferred_type=_arrow_kind(arrow.schema.field(n).type))
+            DetectedColumn(
+                name=n,
+                original_name=o,
+                inferred_type=_arrow_kind(arrow.schema.field(n).type),
+                notes=_arrow_notes(arrow.schema.field(n).type),
+            )
             for n, o in zip(names, pq.read_schema(p).names, strict=True)
         ]
         table = DetectedTable(
@@ -1725,6 +1744,19 @@ def ingest_file(store: WorkspaceStore, path: str | Path, options: IngestOptions 
         raise IngestError(str(exc)) from exc
 
 
+def _storable_decimals(name: str, arr: Any) -> Any:
+    """Decimals in the widest form DuckDB can hold: 38 digits and no negative scale."""
+    import pyarrow as pa
+
+    t = arr.type
+    try:
+        return arr.cast(pa.decimal128(min(38, t.precision - min(t.scale, 0)), max(t.scale, 0)))
+    except pa.ArrowInvalid as exc:
+        raise IngestError(
+            f"column {name!r} has decimals with more than 38 digits, which cannot be stored exactly"
+        ) from exc
+
+
 def _frame_to_arrow(df: pd.DataFrame, cols: list[DetectedColumn]) -> Any:
     import pyarrow as pa
 
@@ -1743,6 +1775,8 @@ def _frame_to_arrow(df: pd.DataFrame, cols: list[DetectedColumn]) -> Any:
                 arr = pa.array(s, type=pa.int64(), from_pandas=True)
             except (pa.ArrowInvalid, OverflowError):  # only unsigned values go past the int64 range
                 arr = pa.array(s, type=pa.uint64(), from_pandas=True)
+        elif isinstance(s.dtype, pd.ArrowDtype):
+            arr = _storable_decimals(name, pa.array(s))
         elif typ == "float":
             arr = pa.array(s, type=pa.float64(), from_pandas=True)
         elif typ == "boolean":
