@@ -458,6 +458,32 @@ def test_parquet_large_unsigned_integers_are_stored_exactly(tmp_path, store):
     assert store.execute_read("SELECT big FROM unsigned").column_values("big") == big
 
 
+@pytest.mark.parametrize("ext", ["csv", "xlsx", "json"])
+def test_large_whole_numbers_are_stored_exactly(tmp_path, store, ext):
+    values = [1, None, 2**53 + 1, 2**64 - 1]
+    p = tmp_path / f"ids.{ext}"
+    if ext == "csv":
+        p.write_text("n,k\n" + "".join(f"{'' if v is None else v},a\n" for v in values))
+    elif ext == "xlsx":
+        wb = openpyxl.Workbook()
+        for row in [["n", "k"], *[[v and str(v), "a"] for v in values]]:  # number cells hold 15 digits
+            wb.active.append(row)
+        wb.save(p)
+    else:
+        p.write_text(json.dumps([{"n": v, "k": "a"} for v in values]))
+    t = inspect_file(p).tables[0]
+    assert t.columns[0].inferred_type == "integer"
+    assert [r[0] for r in t.preview_rows] == values
+    ingest_file(store, p)
+    assert store.execute_read("SELECT n FROM ids").column_values("n") == values
+
+
+def test_whole_numbers_too_large_to_store_are_reported():
+    _, info = infer_column(["1", str(2**64)], "n")
+    assert info.inferred_type == "float"
+    assert info.notes == ["whole numbers beyond 64 bits are stored as approximate values"]
+
+
 # ------------------------------------------------------------------------ inference unit
 
 

@@ -640,6 +640,17 @@ def infer_column(
     return _col_result(name, original, "string", out, null_count, notes, nonconf, len(nonconf), candidate)
 
 
+def _exact_int(v: Any) -> int | None:
+    """The whole number in a cell, read without the rounding a float applies past 2**53."""
+    if isinstance(v, int | np.integer):
+        return int(v)
+    if isinstance(v, float):
+        return int(v) if v.is_integer() and abs(v) < 2**53 else None
+    if isinstance(v, str) and re.fullmatch(r"[+-]?(\d{1,3}(,\d{3}){1,9}|\d{1,30})", v.strip()):
+        return int(v.replace(",", ""))
+    return None
+
+
 def _numeric_result(
     name: str,
     original: str,
@@ -652,7 +663,22 @@ def _numeric_result(
     nonconf: list[str] | None = None,
 ) -> tuple[pd.Series, DetectedColumn]:
     valid = nums.dropna()
-    integral = bool((valid == np.floor(valid)).all()) and bool((valid.abs() < 2**53).all())
+    integral = bool((valid == np.floor(valid)).all())
+    if integral and force != "float" and bool((valid.abs() >= 2**53).any()):
+        ints = [
+            None if math.isnan(n) else _exact_int(v)
+            for v, n in zip(raw[~na_mask], nums.tolist(), strict=True)
+        ]
+        found = [i for i in ints if i is not None]
+        if len(found) == len(valid):
+            if (min(found) >= -(2**63) and max(found) < 2**63) or (min(found) >= 0 and max(found) < 2**64):
+                series = pd.Series([None] * len(raw), dtype=object)
+                series[~na_mask] = pd.Series(ints, dtype=object).values
+                return _col_result(
+                    name, original, "integer", series, null_count, notes, nonconf, len(nonconf or [])
+                )
+            notes.append("whole numbers beyond 64 bits are stored as approximate values")
+    integral = integral and bool((valid.abs() < 2**53).all())
     typ = force if force in ("integer", "float") else ("integer" if integral else "float")
     if typ == "integer" and not integral:
         notes.append("fractional values rounded to integers")
@@ -1362,6 +1388,17 @@ def _csv_tables(
 # ------------------------------------------------------------------------- JSON
 
 
+def _flatten(record: dict[str, Any], prefix: str = "") -> dict[str, Any]:
+    """Nested objects as ``a_b`` keys, in the column order of ``pd.json_normalize``: plain values first."""
+    out = {} if prefix else {str(k): v for k, v in record.items() if not isinstance(v, dict)}
+    for k, v in record.items():
+        if isinstance(v, dict):
+            out.update(_flatten(v, f"{prefix}{k}_"))
+        elif prefix:
+            out[f"{prefix}{k}"] = v
+    return out
+
+
 def _json_frame(path: Path, fmt: Format) -> tuple[pd.DataFrame, list[str]]:
     notes: list[str] = []
     if fmt == "ndjson":
@@ -1407,7 +1444,8 @@ def _json_frame(path: Path, fmt: Format) -> tuple[pd.DataFrame, list[str]]:
             data = [{"value": x} for x in data]
         else:
             raise IngestError("JSON array must contain objects")
-    df = pd.json_normalize(data, sep="_") if data else pd.DataFrame()
+    # dtype=object: pandas would turn whole numbers next to blanks into floats.
+    df = pd.DataFrame([_flatten(r) for r in data], dtype=object)
     for c in df.columns:
         if df[c].map(lambda v: isinstance(v, list | dict)).any():
             df[c] = df[c].map(lambda v: json.dumps(v) if isinstance(v, list | dict) else v)
