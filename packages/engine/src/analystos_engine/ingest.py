@@ -1701,7 +1701,10 @@ def _frame_to_arrow(df: pd.DataFrame, cols: list[DetectedColumn]) -> Any:
         elif typ == "timestamp":
             arr = pa.array(pd.to_datetime(s), type=pa.timestamp("us"))
         elif typ == "integer":
-            arr = pa.array(s, type=pa.int64(), from_pandas=True)
+            try:
+                arr = pa.array(s, type=pa.int64(), from_pandas=True)
+            except (pa.ArrowInvalid, OverflowError):  # only unsigned values go past the int64 range
+                arr = pa.array(s, type=pa.uint64(), from_pandas=True)
         elif typ == "float":
             arr = pa.array(s, type=pa.float64(), from_pandas=True)
         elif typ == "boolean":

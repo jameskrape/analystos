@@ -447,6 +447,17 @@ def test_parquet_whole_numbers_next_to_blanks_are_stored_exactly(tmp_path, store
     assert store.execute_read("SELECT n FROM blanks").column_values("n") == values
 
 
+def test_parquet_large_unsigned_integers_are_stored_exactly(tmp_path, store):
+    p = tmp_path / "unsigned.parquet"
+    big = [1, None, 2**64 - 1]
+    pq.write_table(
+        pa.table({"big": pa.array(big, pa.uint64()), "small": pa.array([1, None, 2], pa.uint64())}), p
+    )
+    info = ingest_file(store, p)
+    assert [c.type for c in info.columns] == ["UBIGINT", "BIGINT"]
+    assert store.execute_read("SELECT big FROM unsigned").column_values("big") == big
+
+
 # ------------------------------------------------------------------------ inference unit
 
 
