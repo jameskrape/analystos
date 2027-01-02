@@ -9,7 +9,7 @@ import time
 from pathlib import Path
 
 from .generator import generate
-from .loader import bootstrap_paths, default_cache_dir
+from .loader import bootstrap_paths, cache_lock, default_cache_dir
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -28,7 +28,8 @@ def main(argv: list[str] | None = None) -> int:
     out = args.out or default_cache_dir(args.seed)
     if args.cmd == "generate":
         t0 = time.perf_counter()
-        m = generate(out, seed=args.seed)
+        with cache_lock(out):
+            m = generate(out, seed=args.seed)
         print(
             f"generated {len(m.files)} files, {m.order_count:,} orders, {m.order_line_count:,} lines "
             f"in {time.perf_counter() - t0:.1f}s -> {out}\ncontent hash {m.content_hash}"

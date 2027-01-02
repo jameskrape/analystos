@@ -7,9 +7,12 @@ semantic model, relationships, data-quality rules and answer key to persist.
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import os
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Literal
 
@@ -142,12 +145,23 @@ def _valid_cache(data_dir: Path, seed: int) -> Manifest | None:
     return manifest
 
 
+@contextmanager
+def cache_lock(data_dir: Path) -> Iterator[None]:
+    """Let one thread or process at a time check and generate `data_dir`; the lock dies with its holder."""
+    data_dir = data_dir.resolve()
+    data_dir.parent.mkdir(parents=True, exist_ok=True)
+    with (data_dir.parent / f".{data_dir.name}.lock").open("w") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        yield
+
+
 def bootstrap_paths(cache_dir: str | Path | None = None, seed: int = 42) -> DemoPaths:
     """Return paths to a verified dataset, generating it into `cache_dir` if missing or stale."""
     data_dir = Path(cache_dir).resolve() if cache_dir else default_cache_dir(seed)
-    manifest = _valid_cache(data_dir, seed)
-    if manifest is None:
-        manifest = generate(data_dir, seed=seed)
+    with cache_lock(data_dir):
+        manifest = _valid_cache(data_dir, seed)
+        if manifest is None:
+            manifest = generate(data_dir, seed=seed)
     return DemoPaths(
         data_dir=data_dir,
         manifest=manifest,

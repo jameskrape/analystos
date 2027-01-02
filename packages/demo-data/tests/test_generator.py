@@ -2,11 +2,17 @@
 
 from __future__ import annotations
 
+import multiprocessing
 import time
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from pathlib import Path
 
 import openpyxl
 import pytest
 from analystos_demo import generate
+from analystos_demo.generator import Manifest
+
+_EMPTY_MANIFEST = Manifest.model_construct(files=[])
 
 
 def test_same_seed_same_content_hash(demo, tmp_path):
@@ -175,3 +181,30 @@ def test_stories_are_robust_to_the_seed(tmp_path):
         r["cost_vs_plan_pct"] for r in op["roofing_unit_cost_by_supplier"] if r["supplier"] != "supplier_mix"
     ]
     assert max(roofing) - min(roofing) < 0.02, "Roofing's increase is broad across suppliers"
+
+
+def _bootstrap_twice_with_slow_generator(cache: str) -> None:
+    """Run in a fresh process: two threads bootstrap `cache` with a generator that is slow and logs each run."""
+    import analystos_demo.loader as loader
+
+    log = Path(cache) / "generated.log"
+
+    def slow_generate(out: Path, seed: int) -> Manifest:
+        time.sleep(1)
+        out.mkdir(parents=True, exist_ok=True)
+        with log.open("a") as fh:
+            fh.write("generated\n")
+        return _EMPTY_MANIFEST
+
+    loader.generate = slow_generate
+    loader._valid_cache = lambda *_: _EMPTY_MANIFEST if log.exists() else None
+    with ThreadPoolExecutor(2) as threads:
+        list(threads.map(loader.bootstrap_paths, [cache, cache]))
+
+
+def test_concurrent_bootstraps_generate_once(tmp_path):
+    """Demo loads run on several threads, and `make demo` may run beside the API: only one may write the files."""
+    cache = tmp_path / "cache"
+    with ProcessPoolExecutor(2, mp_context=multiprocessing.get_context("spawn")) as processes:
+        list(processes.map(_bootstrap_twice_with_slow_generator, [str(cache)] * 2))
+    assert (cache / "generated.log").read_text() == "generated\n"
