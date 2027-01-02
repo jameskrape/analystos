@@ -1637,6 +1637,7 @@ def load_table_frame(
 
         try:
             arrow = pq.read_table(p)
+            arrow.validate(full=True)
         except Exception as exc:
             raise IngestError(f"cannot read parquet file: {exc}") from exc
         names = _dedupe([normalize_column_name(n, i) for i, n in enumerate(arrow.column_names)])

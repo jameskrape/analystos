@@ -429,6 +429,16 @@ def test_parquet_preview_keeps_whole_numbers_next_to_blanks(tmp_path):
     assert [type(v) for v in t.columns[0].sample_values] == [int, int]
 
 
+def test_reject_parquet_files_with_invalid_text(tmp_path, store):
+    data = pa.py_buffer("h\u00e9".encode() + b"ab\xc3")
+    text = pa.Array.from_buffers(pa.string(), 2, [None, pa.array([0, 3, 6], pa.int32()).buffers()[1], data])
+    p = tmp_path / "text.parquet"
+    pq.write_table(pa.table({"v": text}), p)
+    with pytest.raises(IngestError, match="cannot read parquet file"):
+        ingest_file(store, p)
+    assert store.list_tables() == []
+
+
 # ------------------------------------------------------------------------ inference unit
 
 
