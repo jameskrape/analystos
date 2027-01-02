@@ -411,6 +411,24 @@ def test_parquet(tmp_path, store):
     assert store.execute_read("SELECT sum(amount) FROM lines").scalar() == 4.0
 
 
+def test_parquet_preview_includes_a_named_pandas_index(tmp_path):
+    p = tmp_path / "indexed.parquet"
+    pd.DataFrame({"amount": [10, 20]}, index=pd.Index(["a", "b"], name="code")).to_parquet(p)
+    t = inspect_file(p).tables[0]
+    assert [c.name for c in t.columns] == ["amount", "code"]
+    assert [c.sample_values for c in t.columns] == [[10, 20], ["a", "b"]]
+    assert t.preview_rows == [[10, "a"], [20, "b"]]
+
+
+def test_parquet_preview_keeps_whole_numbers_next_to_blanks(tmp_path):
+    p = tmp_path / "blanks.parquet"
+    big = 2**53 + 1  # not representable as a float
+    pd.DataFrame({"n": pd.array([1, None, big], "Int64")}).to_parquet(p)
+    t = inspect_file(p).tables[0]
+    assert t.preview_rows == [[1], [None], [big]]
+    assert [type(v) for v in t.columns[0].sample_values] == [int, int]
+
+
 # ------------------------------------------------------------------------ inference unit
 
 

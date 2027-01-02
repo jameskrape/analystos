@@ -1490,7 +1490,12 @@ def inspect_file(
         except Exception as exc:
             raise IngestError(f"cannot read parquet file: {exc}") from exc
         head = next(pf.iter_batches(batch_size=PREVIEW_ROWS), None)
-        prev = head.to_pandas() if head is not None else pd.DataFrame(columns=pf.schema_arrow.names)
+        # Show the columns as stored: an index saved by pandas is a column, and whole numbers stay whole.
+        prev = (
+            head.to_pandas(ignore_metadata=True, integer_object_nulls=True)
+            if head is not None
+            else pd.DataFrame(columns=pf.schema_arrow.names)
+        )
         cols = [
             DetectedColumn(
                 name=normalize_column_name(f.name, i),
@@ -1636,7 +1641,7 @@ def load_table_frame(
             raise IngestError(f"cannot read parquet file: {exc}") from exc
         names = _dedupe([normalize_column_name(n, i) for i, n in enumerate(arrow.column_names)])
         arrow = arrow.rename_columns(names)
-        df = arrow.to_pandas()
+        df = arrow.to_pandas(ignore_metadata=True)
         cols = [
             DetectedColumn(name=n, original_name=o, inferred_type=_arrow_kind(arrow.schema.field(n).type))
             for n, o in zip(names, pq.read_schema(p).names, strict=True)
