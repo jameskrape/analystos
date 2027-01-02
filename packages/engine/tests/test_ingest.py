@@ -439,6 +439,14 @@ def test_reject_parquet_files_with_invalid_text(tmp_path, store):
     assert store.list_tables() == []
 
 
+def test_parquet_whole_numbers_next_to_blanks_are_stored_exactly(tmp_path, store):
+    p = tmp_path / "blanks.parquet"
+    values = [1, None, 2**53 + 1, -(2**53) - 1, 2**63 - 1]
+    pq.write_table(pa.table({"n": pa.array(values, pa.int64())}), p)
+    ingest_file(store, p)
+    assert store.execute_read("SELECT n FROM blanks").column_values("n") == values
+
+
 # ------------------------------------------------------------------------ inference unit
 
 

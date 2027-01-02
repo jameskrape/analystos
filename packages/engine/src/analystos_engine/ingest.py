@@ -1642,7 +1642,7 @@ def load_table_frame(
             raise IngestError(f"cannot read parquet file: {exc}") from exc
         names = _dedupe([normalize_column_name(n, i) for i, n in enumerate(arrow.column_names)])
         arrow = arrow.rename_columns(names)
-        df = arrow.to_pandas(ignore_metadata=True)
+        df = arrow.to_pandas(ignore_metadata=True, integer_object_nulls=True)
         cols = [
             DetectedColumn(name=n, original_name=o, inferred_type=_arrow_kind(arrow.schema.field(n).type))
             for n, o in zip(names, pq.read_schema(p).names, strict=True)
@@ -1680,9 +1680,6 @@ def ingest_file(store: WorkspaceStore, path: str | Path, options: IngestOptions 
         validate_table_name(name)
     except StoreError as exc:
         raise IngestError(str(exc)) from exc
-    for col in df.columns:
-        if df[col].dtype == object:
-            df[col] = df[col].map(lambda v: None if _is_missing(v) else v)
     arrow = _frame_to_arrow(df, table.columns)
     try:
         return store.write_table(name, arrow, if_exists=opts.if_exists)
