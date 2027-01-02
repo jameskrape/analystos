@@ -3,9 +3,13 @@ report block references and other hardening (R-19, R-45, R-51, R-52)."""
 
 from __future__ import annotations
 
+import time
 from typing import Any
 
+from analystos_api.models import Report
 from conftest import ApiClient
+from sqlalchemy import event, select
+from sqlalchemy.exc import OperationalError
 
 API = "/api/v1"
 
@@ -149,3 +153,53 @@ def test_report_blocks_must_reference_this_workspace(client: ApiClient) -> None:
         json={"title": "r", "blocks": [{"type": "chart", "artifact_id": "art_missing"}]},
     )
     assert r.status_code == 422
+
+
+def test_a_created_row_is_committed_before_the_response_is_sent(
+    app: Any, local_client: ApiClient, workspace: dict[str, Any]
+) -> None:
+    """A client that reads right after a 201 must find the row, however slow the commit is."""
+    factory = app.state.aos.session_factory
+    visible: list[int] = []
+
+    async def probe(scope: Any, receive: Any, send: Any) -> None:
+        async def checked_send(message: Any) -> None:
+            if message["type"] == "http.response.start":
+                with factory() as db:
+                    visible.append(len(db.scalars(select(Report)).all()))
+            await send(message)
+
+        await app(scope, receive, checked_send)
+
+    def slow_commit(_session: Any) -> None:
+        time.sleep(0.3)
+
+    prober = ApiClient(probe)
+    prober.cookies = local_client.cookies
+    event.listen(factory, "before_commit", slow_commit)
+    try:
+        r = prober.post(f"/api/v1/workspaces/{workspace['id']}/reports", json={"title": "Q2"})
+    finally:
+        event.remove(factory, "before_commit", slow_commit)
+    assert r.status_code == 201, r.text
+    assert visible == [1]
+
+
+def test_a_failed_commit_is_reported_as_an_error(
+    app: Any, local_client: ApiClient, workspace: dict[str, Any]
+) -> None:
+    factory = app.state.aos.session_factory
+
+    def broken_commit(_session: Any) -> None:
+        raise OperationalError("COMMIT", {}, Exception("disk full"))
+
+    caller = ApiClient(app, raise_server_exceptions=False)
+    caller.cookies = local_client.cookies
+    event.listen(factory, "before_commit", broken_commit)
+    try:
+        r = caller.post(f"/api/v1/workspaces/{workspace['id']}/reports", json={"title": "Q2"})
+    finally:
+        event.remove(factory, "before_commit", broken_commit)
+    assert r.status_code == 500 and r.json()["code"] == "internal_error", r.text
+    with factory() as db:
+        assert db.scalars(select(Report)).all() == []

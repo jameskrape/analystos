@@ -49,7 +49,9 @@ def get_db(request: Request) -> Iterator[Session]:
 
 
 StateDep = Annotated[AppState, Depends(get_state)]
-DbDep = Annotated[Session, Depends(get_db)]
+# scope="function" commits before the response is sent. The default commits after it, so a client could
+# miss the row it just created, and a failed commit would still look like a success.
+DbDep = Annotated[Session, Depends(get_db, scope="function")]
 
 
 def client_ip(request: Request) -> str | None:
